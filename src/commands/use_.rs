@@ -22,6 +22,7 @@ pub(crate) struct ResolvedProfileSwitch {
     pub profile_meta: ProfileMeta,
     pub state_mode: StateMode,
     pub backup_on_switch: bool,
+    pub max_backups: usize,
 }
 
 pub fn run(args: UseArgs, home: &Path) -> Result<()> {
@@ -247,6 +248,7 @@ pub(crate) fn resolve_profile_switch_request(
         profile_meta,
         state_mode,
         backup_on_switch: config.settings.backup_on_switch,
+        max_backups: config.settings.max_backups,
     })
 }
 
@@ -303,15 +305,25 @@ pub(crate) fn apply_resolved_profile_switch(
     user_home: &Path,
 ) -> Result<()> {
     let profile_store = ProfileStore::new(home);
-    if resolved.backup_on_switch {
+    if resolved.backup_on_switch && !emit_env {
         let backup_manager = BackupManager::new(home);
         let profile_dir = profile_store.profile_dir(resolved.tool, &resolved.profile_name);
-        backup_manager.snapshot(
+        let backup_path = backup_manager.snapshot(
             resolved.tool,
             &resolved.profile_name,
             &profile_dir,
             &resolved.profile_meta,
         )?;
+        let backup_id = crate::backup::backup_id_from_snapshot_path(&backup_path);
+        if resolved.max_backups > 0 {
+            if let Err(e) =
+                backup_manager.prune_preserving(resolved.max_backups, backup_id.as_deref())
+            {
+                output::print_warning_stderr(format!(
+                    "Warning: could not prune old backups: {e:#}"
+                ));
+            }
+        }
     }
 
     if let Ok(config) = ConfigStore::new(home).load() {
@@ -1643,6 +1655,7 @@ mod tests {
                 profile_meta,
                 state_mode: StateMode::Isolated,
                 backup_on_switch: true,
+                max_backups: 10,
             },
             &home,
             &user_home,
@@ -1687,6 +1700,7 @@ mod tests {
                     profile_meta: profile_meta.clone(),
                     state_mode: StateMode::Isolated,
                     backup_on_switch: false,
+                    max_backups: 10,
                 },
                 &home,
                 &user_home,
@@ -1702,6 +1716,7 @@ mod tests {
                     profile_meta,
                     state_mode: StateMode::Shared,
                     backup_on_switch: false,
+                    max_backups: 10,
                 },
                 &home,
                 &user_home,
@@ -1796,5 +1811,48 @@ mod tests {
         let live = live_match_map(&home, &user_home, &[Tool::Claude, Tool::Gemini]).unwrap();
         assert_eq!(live["claude"], serde_json::Value::Null);
         assert_eq!(live["gemini"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn use_emit_env_skips_backup() {
+        let _g = crate::SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _storage = EnvVarGuard::set("AISW_CLAUDE_AUTH_STORAGE", "file");
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let user_home = tmp.path().join("uhome");
+        fs::create_dir_all(&home).unwrap();
+        setup_claude_api_key_profile(&home, "work");
+
+        run_in(use_args(Tool::Claude, "work", true), &home, &user_home).unwrap();
+
+        let entries = BackupManager::new(&home).list().unwrap();
+        assert!(entries.is_empty(), "--emit-env must not create backups");
+    }
+
+    #[test]
+    fn use_prunes_backups_to_max_backups_per_profile() {
+        let _g = crate::SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _storage = EnvVarGuard::set("AISW_CLAUDE_AUTH_STORAGE", "file");
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let user_home = tmp.path().join("uhome");
+        fs::create_dir_all(&home).unwrap();
+        setup_claude_api_key_profile(&home, "work");
+
+        let cs = ConfigStore::new(&home);
+        let mut cfg = cs.load().unwrap();
+        cfg.settings.max_backups = 2;
+        cs.save(&cfg).unwrap();
+
+        for _ in 0..4 {
+            run_in(use_args(Tool::Claude, "work", false), &home, &user_home).unwrap();
+        }
+
+        let entries = BackupManager::new(&home).list().unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "use must prune snapshots down to max_backups"
+        );
     }
 }
