@@ -308,14 +308,17 @@ pub(crate) fn apply_resolved_profile_switch(
     if resolved.backup_on_switch && !emit_env {
         let backup_manager = BackupManager::new(home);
         let profile_dir = profile_store.profile_dir(resolved.tool, &resolved.profile_name);
-        backup_manager.snapshot(
+        let backup_path = backup_manager.snapshot(
             resolved.tool,
             &resolved.profile_name,
             &profile_dir,
             &resolved.profile_meta,
         )?;
+        let backup_id = crate::backup::backup_id_from_snapshot_path(&backup_path);
         if resolved.max_backups > 0 {
-            if let Err(e) = backup_manager.prune(resolved.max_backups) {
+            if let Err(e) =
+                backup_manager.prune_preserving(resolved.max_backups, backup_id.as_deref())
+            {
                 output::print_warning_stderr(format!(
                     "Warning: could not prune old backups: {e:#}"
                 ));

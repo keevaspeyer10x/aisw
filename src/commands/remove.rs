@@ -111,19 +111,16 @@ pub(crate) fn run_inner(args: RemoveArgs, home: &Path, confirmed: bool) -> Resul
     let backup_manager = BackupManager::new(home);
     let backup_path =
         backup_manager.snapshot(args.tool, profile_name, &profile_dir, profile_meta)?;
+    let backup_id = crate::backup::backup_id_from_snapshot_path(&backup_path);
     if config.settings.max_backups > 0 {
-        if let Err(e) = backup_manager.prune(config.settings.max_backups) {
+        if let Err(e) =
+            backup_manager.prune_preserving(config.settings.max_backups, backup_id.as_deref())
+        {
             crate::output::print_warning_stderr(format!(
                 "Warning: could not prune old backups: {e:#}"
             ));
         }
     }
-    let backup_id = backup_path
-        .ancestors()
-        .nth(2)
-        .and_then(|path| path.file_name())
-        .and_then(|name| name.to_str())
-        .map(str::to_owned);
 
     if profile_meta.credential_backend == crate::config::CredentialBackend::SystemKeyring {
         auth::secure_store::delete_profile_secret(args.tool, profile_name)?;

@@ -15,6 +15,7 @@ use crate::types::Tool;
 
 const BACKUPS_DIR: &str = "backups";
 const METADATA_FILE: &str = ".aisw-backup.json";
+const STAGING_PREFIX: &str = ".staging-";
 static BACKUP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -54,53 +55,72 @@ impl BackupManager {
         profile_meta: &ProfileMeta,
     ) -> Result<PathBuf> {
         profile_meta.credential_backend.validate_for_tool(tool)?;
-        let (backup_id, backup_root) = self.create_unique_backup_root()?;
-        let dest = backup_root.join(tool.dir_name()).join(name);
+        let (backup_id, staging_root, backup_root) = self.create_unique_staging_root()?;
+        let staging_dest = staging_root.join(tool.dir_name()).join(name);
+        let final_dest = backup_root.join(tool.dir_name()).join(name);
 
         let mut secret_snapshotted = false;
         let result = (|| -> Result<()> {
-            fs::create_dir_all(&dest)
-                .with_context(|| format!("could not create backup directory {}", dest.display()))?;
+            fs::create_dir_all(&staging_dest).with_context(|| {
+                format!(
+                    "could not create backup directory {}",
+                    staging_dest.display()
+                )
+            })?;
 
             if profile_meta.credential_backend == CredentialBackend::SystemKeyring {
                 secure_store::snapshot_profile_secret(tool, name, &backup_id)?;
                 secret_snapshotted = true;
             }
 
-            copy_profile_tree(tool, profile_dir, &dest)?;
+            copy_profile_tree(tool, profile_dir, &staging_dest)?;
 
             write_metadata(
-                &dest.join(METADATA_FILE),
+                &staging_dest.join(METADATA_FILE),
                 &BackupProfileMetadata {
                     profile_meta: profile_meta.clone(),
                 },
-            )
+            )?;
+
+            fs::rename(&staging_root, &backup_root).with_context(|| {
+                format!(
+                    "could not publish backup directory {}",
+                    backup_root.display()
+                )
+            })
         })();
 
         if let Err(err) = result {
             if secret_snapshotted {
                 let _ = secure_store::delete_backup_secret(tool, name, &backup_id);
             }
-            let _ = fs::remove_dir_all(&backup_root);
+            let _ = fs::remove_dir_all(&staging_root);
             return Err(err);
         }
 
-        Ok(dest)
+        Ok(final_dest)
     }
 
-    fn create_unique_backup_root(&self) -> Result<(String, PathBuf)> {
+    fn create_unique_staging_root(&self) -> Result<(String, PathBuf, PathBuf)> {
         let base = self.backups_dir();
         fs::create_dir_all(&base)
             .with_context(|| format!("could not create backups dir {}", base.display()))?;
         for _ in 0..10_000 {
             let backup_id = backup_id_now();
-            let root = base.join(&backup_id);
-            match fs::create_dir(&root) {
-                Ok(()) => return Ok((backup_id, root)),
+            let final_root = base.join(&backup_id);
+            if final_root.exists() {
+                continue;
+            }
+            let staging_root = base.join(format!("{STAGING_PREFIX}{backup_id}"));
+            match fs::create_dir(&staging_root) {
+                Ok(()) => return Ok((backup_id, staging_root, final_root)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
                     return Err(err).with_context(|| {
-                        format!("could not create backup directory {}", root.display())
+                        format!(
+                            "could not create staging backup directory {}",
+                            staging_root.display()
+                        )
                     });
                 }
             }
@@ -133,6 +153,9 @@ impl BackupManager {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_owned();
+            if backup_id.starts_with(STAGING_PREFIX) {
+                continue;
+            }
 
             for tool in Tool::ALL {
                 let tool_path = ts_path.join(tool.dir_name());
@@ -221,16 +244,27 @@ impl BackupManager {
         Ok(())
     }
 
-    /// Remove oldest managed timestamped backup directories beyond `max_backups`
-    /// per `(tool, profile)`. Non-timestamped manual directories are never removed.
+    /// Remove oldest complete managed timestamped backup directories beyond
+    /// `max_backups` per `(tool, profile)`. Non-timestamped manual directories
+    /// and incomplete snapshots (missing `.aisw-backup.json`) are never counted
+    /// toward retention so an interrupted snapshot cannot evict the last
+    /// complete restore point.
     pub fn prune(&self, max_backups: usize) -> Result<()> {
+        self.prune_preserving(max_backups, None)
+    }
+
+    /// Same as [`Self::prune`], additionally guaranteeing `preserve_id` is not
+    /// deleted (for example, the snapshot just created for the current switch
+    /// or removal if the system clock jumped backward).
+    pub fn prune_preserving(&self, max_backups: usize, preserve_id: Option<&str>) -> Result<()> {
         let base = self.backups_dir();
         if !base.exists() {
             return Ok(());
         }
 
         let mut by_target: HashMap<(Tool, String), Vec<String>> = HashMap::new();
-        let mut managed_targets: HashMap<String, Vec<(Tool, String)>> = HashMap::new();
+        let mut managed_targets: HashMap<String, Vec<(Tool, String, CredentialBackend)>> =
+            HashMap::new();
 
         for entry in fs::read_dir(&base)? {
             let entry = match entry {
@@ -252,13 +286,13 @@ impl BackupManager {
             if !is_managed_backup_id(&backup_id) {
                 continue;
             }
-            let targets = collect_backup_targets(&entry.path())?;
+            let targets = collect_complete_backup_targets(&entry.path())?;
             if targets.is_empty() {
                 continue;
             }
-            for target in &targets {
+            for (tool, profile_name, _) in &targets {
                 by_target
-                    .entry(target.clone())
+                    .entry((*tool, profile_name.clone()))
                     .or_default()
                     .push(backup_id.clone());
             }
@@ -266,6 +300,9 @@ impl BackupManager {
         }
 
         let mut retained: HashSet<String> = HashSet::new();
+        if let Some(id) = preserve_id {
+            retained.insert(id.to_owned());
+        }
         for ids in by_target.values_mut() {
             ids.sort_by(|a, b| b.cmp(a));
             for id in ids.iter().take(max_backups) {
@@ -280,11 +317,27 @@ impl BackupManager {
             .collect();
         stale.sort();
 
+        let mut first_keyring_err: Option<anyhow::Error> = None;
         for old in stale {
+            let mut keyring_failed = false;
             if let Some(targets) = managed_targets.get(&old) {
-                for (tool, profile_name) in targets {
-                    let _ = secure_store::delete_backup_secret(*tool, profile_name, &old);
+                for (tool, profile_name, backend) in targets {
+                    if *backend == CredentialBackend::SystemKeyring {
+                        if let Err(err) =
+                            secure_store::delete_backup_secret(*tool, profile_name, &old)
+                        {
+                            keyring_failed = true;
+                            if first_keyring_err.is_none() {
+                                first_keyring_err = Some(err.context(format!(
+                                    "could not remove keyring secret for backup {old} ({tool}/{profile_name})"
+                                )));
+                            }
+                        }
+                    }
                 }
+            }
+            if keyring_failed {
+                continue;
             }
             let path = base.join(&old);
             match fs::remove_dir_all(&path) {
@@ -298,11 +351,26 @@ impl BackupManager {
             }
         }
 
+        if let Some(err) = first_keyring_err {
+            return Err(err);
+        }
+
         Ok(())
     }
 }
 
-fn collect_backup_targets(backup_root: &Path) -> Result<Vec<(Tool, String)>> {
+pub(crate) fn backup_id_from_snapshot_path(backup_path: &Path) -> Option<String> {
+    backup_path
+        .ancestors()
+        .nth(2)
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+fn collect_complete_backup_targets(
+    backup_root: &Path,
+) -> Result<Vec<(Tool, String, CredentialBackend)>> {
     let mut targets = Vec::new();
     for tool in Tool::ALL {
         let tool_path = backup_root.join(tool.dir_name());
@@ -333,8 +401,20 @@ fn collect_backup_targets(backup_root: &Path) -> Result<Vec<(Tool, String)>> {
             if !ft.is_dir() || ft.is_symlink() {
                 continue;
             }
+            let metadata_path = profile_entry.path().join(METADATA_FILE);
+            let metadata_meta = match fs::symlink_metadata(&metadata_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if !metadata_meta.is_file() || metadata_meta.file_type().is_symlink() {
+                continue;
+            }
+            let backend = read_metadata(&metadata_path)
+                .map(|m| m.profile_meta.credential_backend)
+                .unwrap_or(CredentialBackend::File);
             if let Some(profile_name) = profile_entry.file_name().to_str() {
-                targets.push((tool, profile_name.to_owned()));
+                targets.push((tool, profile_name.to_owned(), backend));
             }
         }
     }
@@ -420,6 +500,10 @@ fn is_core_credential_file(tool: Tool, relative: &Path) -> bool {
     }
 }
 
+fn may_contain_core_credential(tool: Tool, relative_dir: &Path) -> bool {
+    matches!(tool, Tool::Antigravity) && relative_dir == Path::new("app")
+}
+
 fn copy_profile_tree(tool: Tool, src_root: &Path, dest_root: &Path) -> Result<()> {
     let meta =
         fs::metadata(src_root).with_context(|| format!("could not read {}", src_root.display()))?;
@@ -435,9 +519,16 @@ fn copy_profile_dir(
     current_src: &Path,
     dest_root: &Path,
 ) -> Result<()> {
+    let current_rel = current_src
+        .strip_prefix(src_root)
+        .with_context(|| format!("could not relativize {}", current_src.display()))?;
     let entries = match fs::read_dir(current_src) {
         Ok(rd) => rd,
-        Err(err) if err.kind() == io::ErrorKind::NotFound && current_src != src_root => {
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                && current_src != src_root
+                && !may_contain_core_credential(tool, current_rel) =>
+        {
             return Ok(());
         }
         Err(err) => {
@@ -454,12 +545,22 @@ fn copy_profile_dir(
                     .with_context(|| format!("could not read {}", current_src.display()));
             }
         };
+        let entry_path = entry.path();
+        let entry_rel = entry_path
+            .strip_prefix(src_root)
+            .with_context(|| format!("could not relativize {}", entry_path.display()))?;
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && !is_core_credential_file(tool, entry_rel)
+                    && !may_contain_core_credential(tool, entry_rel) =>
+            {
+                continue;
+            }
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("could not inspect {}", entry.path().display()));
+                    .with_context(|| format!("could not inspect {}", entry_path.display()));
             }
         };
         if file_type.is_symlink() {
@@ -1434,5 +1535,94 @@ mod tests {
 
         assert!(m.list().unwrap().is_empty());
         assert!(manual.exists());
+    }
+
+    #[test]
+    fn incomplete_snapshot_does_not_evict_last_complete_backup() {
+        let dir = tempdir().unwrap();
+        let profile_dir = make_profile(
+            dir.path(),
+            Tool::Claude,
+            "primary",
+            &[(".credentials.json", b"good")],
+        );
+        let m = manager(dir.path());
+        let complete = m
+            .snapshot(Tool::Claude, "primary", &profile_dir, &profile_meta())
+            .unwrap();
+
+        // Simulate a newer interrupted snapshot with no .aisw-backup.json marker.
+        let incomplete = m
+            .backups_dir()
+            .join("2099-01-01T00-00-00.000Z-0000")
+            .join("claude")
+            .join("primary");
+        fs::create_dir_all(&incomplete).unwrap();
+
+        // Simulate an in-flight staging directory hidden from list() and prune().
+        let staging = m
+            .backups_dir()
+            .join(".staging-2099-01-01T00-00-01.000Z-0000")
+            .join("claude")
+            .join("primary");
+        fs::create_dir_all(&staging).unwrap();
+
+        m.prune(1).unwrap();
+
+        assert!(
+            complete.exists(),
+            "incomplete newer snapshot must never evict the last complete backup"
+        );
+        assert!(
+            m.list()
+                .unwrap()
+                .iter()
+                .all(|e| !e.backup_id.starts_with(STAGING_PREFIX)),
+            "staging directories must be hidden from list()"
+        );
+    }
+
+    #[test]
+    fn copy_profile_dir_rejects_vanished_credential_subtree_but_tolerates_ephemeral() {
+        let dir = tempdir().unwrap();
+        let src_root = dir.path().join("profile");
+        let dst_root = dir.path().join("dest");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&dst_root).unwrap();
+
+        let missing_shared = src_root.join("shared");
+        copy_profile_dir(Tool::Antigravity, &src_root, &missing_shared, &dst_root).unwrap();
+
+        let missing_app = src_root.join("app");
+        assert!(
+            copy_profile_dir(Tool::Antigravity, &src_root, &missing_app, &dst_root).is_err(),
+            "vanished Antigravity app/ subtree may hold core credentials and must fail"
+        );
+    }
+
+    #[test]
+    fn prune_preserving_keeps_pinned_backup_even_under_clock_skew() {
+        let dir = tempdir().unwrap();
+        let profile_dir = make_profile(dir.path(), Tool::Claude, "work", &[("f.json", b"x")]);
+        let m = manager(dir.path());
+
+        let pinned_path = m
+            .snapshot(Tool::Claude, "work", &profile_dir, &profile_meta())
+            .unwrap();
+        let pinned_id = backup_id_from_snapshot_path(&pinned_path).unwrap();
+
+        // Create two snapshots sorting higher (as if taken before a backward clock jump).
+        for _ in 0..2 {
+            m.snapshot(Tool::Claude, "work", &profile_dir, &profile_meta())
+                .unwrap();
+        }
+
+        m.prune_preserving(1, Some(&pinned_id)).unwrap();
+
+        assert!(
+            pinned_path.exists(),
+            "pinned snapshot must not be evicted by higher-sorting backup IDs"
+        );
+        assert_eq!(m.list().unwrap().len(), 2);
     }
 }
