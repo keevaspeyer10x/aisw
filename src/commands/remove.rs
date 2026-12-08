@@ -108,8 +108,16 @@ pub(crate) fn run_inner(args: RemoveArgs, home: &Path, confirmed: bool) -> Resul
     profile_meta
         .credential_backend
         .validate_for_tool(args.tool)?;
+    let backup_manager = BackupManager::new(home);
     let backup_path =
-        BackupManager::new(home).snapshot(args.tool, profile_name, &profile_dir, profile_meta)?;
+        backup_manager.snapshot(args.tool, profile_name, &profile_dir, profile_meta)?;
+    if config.settings.max_backups > 0 {
+        if let Err(e) = backup_manager.prune(config.settings.max_backups) {
+            crate::output::print_warning_stderr(format!(
+                "Warning: could not prune old backups: {e:#}"
+            ));
+        }
+    }
     let backup_id = backup_path
         .ancestors()
         .nth(2)

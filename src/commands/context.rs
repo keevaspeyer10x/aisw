@@ -522,6 +522,7 @@ fn resolve_context_switches(
             profile_meta,
             state_mode,
             backup_on_switch: config.settings.backup_on_switch,
+            max_backups: config.settings.max_backups,
         });
     }
     Ok(switches)

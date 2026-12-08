@@ -481,10 +481,7 @@ fn use_creates_backup_in_backups_dir() {
     let env = TestEnv::new();
     add_claude_profile(&env, "work");
 
-    env.cmd()
-        .args(["use", "claude", "work", "--emit-env"])
-        .assert()
-        .success();
+    env.cmd().args(["use", "claude", "work"]).assert().success();
 
     // backups/ should have been created with at least one entry.
     let backups_dir = env.home_file("backups");
@@ -497,6 +494,28 @@ fn use_creates_backup_in_backups_dir() {
         .filter_map(|e| e.ok())
         .collect();
     assert!(!entries.is_empty(), "at least one backup expected");
+}
+
+#[test]
+fn use_emit_env_does_not_create_backup() {
+    let env = TestEnv::new();
+    add_claude_profile(&env, "work");
+
+    env.cmd()
+        .args(["use", "claude", "work", "--emit-env"])
+        .assert()
+        .success();
+
+    let backups_dir = env.home_file("backups");
+    let count = if backups_dir.exists() {
+        std::fs::read_dir(&backups_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .count()
+    } else {
+        0
+    };
+    assert_eq!(count, 0, "--emit-env should not create a backup snapshot");
 }
 
 #[test]
