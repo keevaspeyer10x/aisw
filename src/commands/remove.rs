@@ -110,7 +110,7 @@ pub(crate) fn run_inner(args: RemoveArgs, home: &Path, confirmed: bool) -> Resul
         .validate_for_tool(args.tool)?;
     let backup_manager = BackupManager::new(home);
     let backup_path =
-        backup_manager.snapshot(args.tool, profile_name, &profile_dir, profile_meta)?;
+        backup_manager.snapshot_full(args.tool, profile_name, &profile_dir, profile_meta)?;
     let backup_id = crate::backup::backup_id_from_snapshot_path(&backup_path);
     if config.settings.max_backups > 0 {
         if let Err(e) =

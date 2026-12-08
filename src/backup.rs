@@ -29,6 +29,12 @@ pub struct BackupManager {
     home: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupScope {
+    Switch,
+    Full,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BackupProfileMetadata {
     profile_meta: ProfileMeta,
@@ -45,14 +51,43 @@ impl BackupManager {
         self.home.join(BACKUPS_DIR)
     }
 
-    /// Snapshot credential and profile metadata files in `profile_dir` into a uniquely
-    /// identified backup directory. Removes the partial directory if snapshotting fails.
+    /// Snapshot credential and top-level profile metadata files in `profile_dir`
+    /// into a uniquely identified backup directory. For Claude and Codex, skips
+    /// subdirectories and transient runtime/SQLite files because non-destructive
+    /// profile switches do not delete `profile_dir` and `restore` overlays files
+    /// without removing existing subdirectories. Removes the partial directory
+    /// and any staged keyring secret if snapshotting fails.
     pub fn snapshot(
         &self,
         tool: Tool,
         name: &str,
         profile_dir: &Path,
         profile_meta: &ProfileMeta,
+    ) -> Result<PathBuf> {
+        self.snapshot_with_scope(tool, name, profile_dir, profile_meta, BackupScope::Switch)
+    }
+
+    /// Snapshot the full `profile_dir` tree (including all nested subdirectories
+    /// and persistent data files such as SQLite databases) before a destructive
+    /// operation such as `remove`. Still tolerates `NotFound` on vanished
+    /// non-credential files while failing closed on core credentials.
+    pub fn snapshot_full(
+        &self,
+        tool: Tool,
+        name: &str,
+        profile_dir: &Path,
+        profile_meta: &ProfileMeta,
+    ) -> Result<PathBuf> {
+        self.snapshot_with_scope(tool, name, profile_dir, profile_meta, BackupScope::Full)
+    }
+
+    fn snapshot_with_scope(
+        &self,
+        tool: Tool,
+        name: &str,
+        profile_dir: &Path,
+        profile_meta: &ProfileMeta,
+        scope: BackupScope,
     ) -> Result<PathBuf> {
         profile_meta.credential_backend.validate_for_tool(tool)?;
         let (backup_id, staging_root, backup_root) = self.create_unique_staging_root()?;
@@ -73,7 +108,7 @@ impl BackupManager {
                 secret_snapshotted = true;
             }
 
-            copy_profile_tree(tool, profile_dir, &staging_dest)?;
+            copy_profile_tree(tool, profile_dir, &staging_dest, scope)?;
 
             write_metadata(
                 &staging_dest.join(METADATA_FILE),
@@ -108,21 +143,12 @@ impl BackupManager {
         for _ in 0..10_000 {
             let backup_id = backup_id_now();
             let final_root = base.join(&backup_id);
-            if final_root.exists() {
+            if path_exists_no_follow(&final_root)? {
                 continue;
             }
             let staging_root = base.join(format!("{STAGING_PREFIX}{backup_id}"));
-            match fs::create_dir(&staging_root) {
-                Ok(()) => return Ok((backup_id, staging_root, final_root)),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "could not create staging backup directory {}",
-                            staging_root.display()
-                        )
-                    });
-                }
+            if claim_staging_root_after_precheck(&staging_root, &final_root)? {
+                return Ok((backup_id, staging_root, final_root));
             }
         }
         bail!(
@@ -246,7 +272,7 @@ impl BackupManager {
 
     /// Remove oldest complete managed timestamped backup directories beyond
     /// `max_backups` per `(tool, profile)`. Non-timestamped manual directories
-    /// and incomplete snapshots (missing `.aisw-backup.json`) are never counted
+    /// and incomplete snapshots (missing, unreadable, or malformed `.aisw-backup.json`) are never counted
     /// toward retention so an interrupted snapshot cannot evict the last
     /// complete restore point.
     pub fn prune(&self, max_backups: usize) -> Result<()> {
@@ -410,9 +436,10 @@ fn collect_complete_backup_targets(
             if !metadata_meta.is_file() || metadata_meta.file_type().is_symlink() {
                 continue;
             }
-            let backend = read_metadata(&metadata_path)
-                .map(|m| m.profile_meta.credential_backend)
-                .unwrap_or(CredentialBackend::File);
+            let backend = match read_metadata(&metadata_path) {
+                Ok(m) => m.profile_meta.credential_backend,
+                Err(_) => return Ok(Vec::new()),
+            };
             if let Some(profile_name) = profile_entry.file_name().to_str() {
                 targets.push((tool, profile_name.to_owned(), backend));
             }
@@ -504,13 +531,55 @@ fn may_contain_core_credential(tool: Tool, relative_dir: &Path) -> bool {
     matches!(tool, Tool::Antigravity) && relative_dir == Path::new("app")
 }
 
-fn copy_profile_tree(tool: Tool, src_root: &Path, dest_root: &Path) -> Result<()> {
+fn path_exists_no_follow(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("could not inspect {}", path.display())),
+    }
+}
+
+/// Atomically claim `staging_root` and re-check `final_root` afterwards so a
+/// concurrent process that published `.staging-<id> -> <id>` after our initial
+/// existence check cannot share `<id>` (or its keyring backup secret key).
+fn claim_staging_root_after_precheck(staging_root: &Path, final_root: &Path) -> Result<bool> {
+    match fs::create_dir(staging_root) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "could not create staging backup directory {}",
+                    staging_root.display()
+                )
+            });
+        }
+    }
+    match path_exists_no_follow(final_root) {
+        Ok(false) => Ok(true),
+        Ok(true) => {
+            let _ = fs::remove_dir(staging_root);
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = fs::remove_dir(staging_root);
+            Err(err)
+        }
+    }
+}
+
+fn copy_profile_tree(
+    tool: Tool,
+    src_root: &Path,
+    dest_root: &Path,
+    scope: BackupScope,
+) -> Result<()> {
     let meta =
         fs::metadata(src_root).with_context(|| format!("could not read {}", src_root.display()))?;
     if !meta.is_dir() {
         bail!("profile path is not a directory: {}", src_root.display());
     }
-    copy_profile_dir(tool, src_root, src_root, dest_root)
+    copy_profile_dir(tool, src_root, src_root, dest_root, scope)
 }
 
 fn copy_profile_dir(
@@ -518,6 +587,7 @@ fn copy_profile_dir(
     src_root: &Path,
     current_src: &Path,
     dest_root: &Path,
+    scope: BackupScope,
 ) -> Result<()> {
     let current_rel = current_src
         .strip_prefix(src_root)
@@ -568,8 +638,8 @@ fn copy_profile_dir(
         }
         let path = entry.path();
         if file_type.is_dir() {
-            if recurse_subdirs_for_backup(tool) {
-                copy_profile_dir(tool, src_root, &path, dest_root)?;
+            if scope == BackupScope::Full || recurse_subdirs_for_backup(tool) {
+                copy_profile_dir(tool, src_root, &path, dest_root, scope)?;
             }
             continue;
         }
@@ -577,7 +647,9 @@ fn copy_profile_dir(
             continue;
         }
         let file_name = entry.file_name();
-        if is_transient_runtime_file(tool, &file_name.to_string_lossy()) {
+        if scope == BackupScope::Switch
+            && is_transient_runtime_file(tool, &file_name.to_string_lossy())
+        {
             continue;
         }
         let relative = path
@@ -1591,11 +1663,25 @@ mod tests {
         fs::create_dir_all(&dst_root).unwrap();
 
         let missing_shared = src_root.join("shared");
-        copy_profile_dir(Tool::Antigravity, &src_root, &missing_shared, &dst_root).unwrap();
+        copy_profile_dir(
+            Tool::Antigravity,
+            &src_root,
+            &missing_shared,
+            &dst_root,
+            BackupScope::Switch,
+        )
+        .unwrap();
 
         let missing_app = src_root.join("app");
         assert!(
-            copy_profile_dir(Tool::Antigravity, &src_root, &missing_app, &dst_root).is_err(),
+            copy_profile_dir(
+                Tool::Antigravity,
+                &src_root,
+                &missing_app,
+                &dst_root,
+                BackupScope::Switch
+            )
+            .is_err(),
             "vanished Antigravity app/ subtree may hold core credentials and must fail"
         );
     }
@@ -1624,5 +1710,109 @@ mod tests {
             "pinned snapshot must not be evicted by higher-sorting backup IDs"
         );
         assert_eq!(m.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn snapshot_full_preserves_nested_claude_and_codex_files_and_sqlite() {
+        let dir = tempdir().unwrap();
+        let claude_dir = make_profile(
+            dir.path(),
+            Tool::Claude,
+            "primary",
+            &[
+                (".credentials.json", br#"{"claudeAiOauth":{}}"#),
+                ("commands/deploy.md", b"# deploy"),
+                ("skills/custom/SKILL.md", b"# skill"),
+                ("plugins/ext.json", b"{}"),
+                ("projects/demo/transcript.jsonl", b"{}"),
+            ],
+        );
+        let codex_dir = make_profile(
+            dir.path(),
+            Tool::Codex,
+            "primary",
+            &[
+                ("auth.json", br#"{"token":"x"}"#),
+                ("rules/team.rules", b"allow"),
+                ("skills/s/SKILL.md", b"# codex skill"),
+                ("thread_history_1.sqlite", b"sqlite-bytes"),
+            ],
+        );
+
+        let m = manager(dir.path());
+        let claude_backup = m
+            .snapshot_full(Tool::Claude, "primary", &claude_dir, &profile_meta())
+            .unwrap();
+        assert!(claude_backup.join(".credentials.json").exists());
+        assert!(claude_backup.join("commands/deploy.md").exists());
+        assert!(claude_backup.join("skills/custom/SKILL.md").exists());
+        assert!(claude_backup.join("plugins/ext.json").exists());
+        assert!(claude_backup
+            .join("projects/demo/transcript.jsonl")
+            .exists());
+
+        let codex_backup = m
+            .snapshot_full(Tool::Codex, "primary", &codex_dir, &profile_meta())
+            .unwrap();
+        assert!(codex_backup.join("auth.json").exists());
+        assert!(codex_backup.join("rules/team.rules").exists());
+        assert!(codex_backup.join("skills/s/SKILL.md").exists());
+        assert!(codex_backup.join("thread_history_1.sqlite").exists());
+    }
+
+    #[test]
+    fn prune_ignores_malformed_metadata_without_evicting_or_deleting() {
+        let dir = tempdir().unwrap();
+        let profile_dir = make_profile(
+            dir.path(),
+            Tool::Claude,
+            "primary",
+            &[(".credentials.json", br#"{"token":"ok"}"#)],
+        );
+        let m = manager(dir.path());
+        let valid = m
+            .snapshot(Tool::Claude, "primary", &profile_dir, &profile_meta())
+            .unwrap();
+
+        let corrupt_root = m.backups_dir().join("2099-01-01T00-00-00.000Z-0000");
+        let corrupt_profile = corrupt_root.join("claude").join("primary");
+        fs::create_dir_all(&corrupt_profile).unwrap();
+        fs::write(corrupt_profile.join(METADATA_FILE), b"{truncated json").unwrap();
+
+        m.prune(1).unwrap();
+
+        assert!(
+            valid.exists(),
+            "backup with malformed metadata must not evict a valid backup"
+        );
+        assert!(
+            corrupt_root.exists(),
+            "backup with malformed metadata must not be deleted with unknown backend"
+        );
+    }
+
+    #[test]
+    fn claim_staging_root_rejects_id_published_after_precheck() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("backups");
+        fs::create_dir_all(&base).unwrap();
+        let id = "2026-12-09T00-00-00.000Z-0000";
+        let staging = base.join(format!("{STAGING_PREFIX}{id}"));
+        let final_root = base.join(id);
+
+        // Simulate peer process finishing rename(.staging-<id> -> <id>) after our precheck.
+        fs::create_dir(&final_root).unwrap();
+        let claimed = claim_staging_root_after_precheck(&staging, &final_root).unwrap();
+        assert!(!claimed, "must reject ID already published after precheck");
+        assert!(!staging.exists(), "must remove staging dir on collision");
+        assert!(final_root.exists(), "must leave published backup untouched");
+
+        // Fresh ID succeeds; duplicate claim while staging exists returns false.
+        let id2 = "2026-12-09T00-00-00.000Z-0001";
+        let staging2 = base.join(format!("{STAGING_PREFIX}{id2}"));
+        let final_root2 = base.join(id2);
+        assert!(claim_staging_root_after_precheck(&staging2, &final_root2).unwrap());
+        assert!(!claim_staging_root_after_precheck(&staging2, &final_root2).unwrap());
+        assert!(staging2.exists());
     }
 }
