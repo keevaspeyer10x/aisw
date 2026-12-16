@@ -690,6 +690,29 @@ fn strict_workspace_guard_blocks_wrapped_codex_and_gemini_before_launch() {
 }
 
 #[test]
+fn prompt_check_uses_profile_names_without_reading_live_tool_state() {
+    let env = TestEnv::new();
+    setup_profiles_and_contexts(&env);
+    env.cmd()
+        .args(["use", "gemini", "work-gemini"])
+        .assert()
+        .success();
+
+    // A directory in place of the live file makes any full status probe fail
+    // deterministically, without a timing threshold or a large fixture.
+    let live_file = env.fake_home.join(".gemini").join(".env");
+    fs::remove_file(&live_file).unwrap();
+    fs::create_dir(&live_file).unwrap();
+
+    env.cmd()
+        .current_dir(&env.fake_home)
+        .args(["workspace", "check", "--prompt"])
+        .assert()
+        .success()
+        .stderr("");
+}
+
+#[test]
 fn workspace_check_warn_mode_allows_launch() {
     let env = TestEnv::new();
     setup_profiles_and_contexts(&env);

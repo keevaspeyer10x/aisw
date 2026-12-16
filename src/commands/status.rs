@@ -604,6 +604,20 @@ fn print_json(
     Ok(())
 }
 
+/// Map of each tool to its active profile name, read straight from config.
+///
+/// Context classification only needs profile *names*, so callers that do not
+/// otherwise need a full `collect_status` (binary detection, credential reads,
+/// keyring access, live-match comparison) should use this instead.
+pub(crate) fn active_profiles_from_config(
+    config: &Config,
+) -> std::collections::HashMap<Tool, Option<String>> {
+    Tool::ALL
+        .iter()
+        .map(|tool| (*tool, config.active_for(*tool).map(str::to_owned)))
+        .collect()
+}
+
 pub(crate) fn derive_context_status(
     config: &Config,
     statuses: &[ToolStatus],
@@ -620,7 +634,13 @@ pub(crate) fn derive_context_status(
             )
         })
         .collect::<std::collections::HashMap<_, _>>();
+    derive_context_status_from_active(config, &active_profiles)
+}
 
+pub(crate) fn derive_context_status_from_active(
+    config: &Config,
+    active_profiles: &std::collections::HashMap<Tool, Option<String>>,
+) -> DerivedContextStatus {
     let mut matches = Vec::new();
     let mut drift_candidates = Vec::new();
     for (name, context) in config.contexts() {
