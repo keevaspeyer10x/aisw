@@ -174,7 +174,7 @@ pub(crate) fn collect_status(
             permissions_ok,
         ) = if let Some(name) = active_name {
             let profiles = config.profiles_for(tool);
-            let profile_meta = &profiles[name];
+            let profile_meta = config.profile_meta(tool, name)?;
             let profile_dir = profile_store.profile_dir(tool, name);
             let (creds, perms) = check_profile_storage(
                 &profile_store,
@@ -604,17 +604,12 @@ fn print_json(
     Ok(())
 }
 
-/// Map of each tool to its active profile name, read straight from config.
-///
-/// Context classification only needs profile *names*, so callers that do not
-/// otherwise need a full `collect_status` (binary detection, credential reads,
-/// keyring access, live-match comparison) should use this instead.
-pub(crate) fn active_profiles_from_config(
-    config: &Config,
+pub(crate) fn active_profiles_from_status(
+    statuses: &[ToolStatus],
 ) -> std::collections::HashMap<Tool, Option<String>> {
-    Tool::ALL
+    statuses
         .iter()
-        .map(|tool| (*tool, config.active_for(*tool).map(str::to_owned)))
+        .map(|status| (status.tool, status.active_profile.clone()))
         .collect()
 }
 
@@ -622,18 +617,7 @@ pub(crate) fn derive_context_status(
     config: &Config,
     statuses: &[ToolStatus],
 ) -> DerivedContextStatus {
-    let active_profiles = Tool::ALL
-        .iter()
-        .map(|tool| {
-            (
-                *tool,
-                statuses
-                    .iter()
-                    .find(|status| status.tool == *tool)
-                    .and_then(|status| status.active_profile.clone()),
-            )
-        })
-        .collect::<std::collections::HashMap<_, _>>();
+    let active_profiles = active_profiles_from_status(statuses);
     derive_context_status_from_active(config, &active_profiles)
 }
 

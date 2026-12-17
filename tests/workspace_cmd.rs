@@ -689,14 +689,22 @@ fn strict_workspace_guard_blocks_wrapped_codex_and_gemini_before_launch() {
     );
 }
 
-#[test]
-fn prompt_check_uses_profile_names_without_reading_live_tool_state() {
+fn strict_matching_workspace() -> TestEnv {
     let env = TestEnv::new();
     setup_profiles_and_contexts(&env);
-    env.cmd()
-        .args(["use", "gemini", "work-gemini"])
-        .assert()
-        .success();
+    for args in [
+        &["workspace", "bind", "--default", "--context", "client-acme"][..],
+        &["workspace", "guard", "--mode", "strict"],
+        &["context", "use", "client-acme"],
+    ] {
+        env.cmd().args(args).assert().success();
+    }
+    env
+}
+
+#[test]
+fn prompt_check_uses_profile_names_without_reading_live_tool_state() {
+    let env = strict_matching_workspace();
 
     // A directory in place of the live file makes any full status probe fail
     // deterministically, without a timing threshold or a large fixture.
@@ -710,6 +718,96 @@ fn prompt_check_uses_profile_names_without_reading_live_tool_state() {
         .assert()
         .success()
         .stderr("");
+
+    for args in [
+        &["workspace", "check", "--tool", "gemini"][..],
+        &["workspace", "check", "--tool", "gemini", "--prompt"],
+        &["workspace", "check"],
+        &["workspace", "status"],
+        &["workspace", "doctor"],
+        &["status"],
+    ] {
+        env.cmd()
+            .current_dir(&env.fake_home)
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(contains(".env"));
+    }
+}
+
+#[test]
+fn missing_active_profile_cannot_satisfy_a_binding() {
+    let env = strict_matching_workspace();
+    let path = env.aisw_home.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["profiles"]["gemini"]
+        .as_object_mut()
+        .unwrap()
+        .remove("work-gemini")
+        .unwrap();
+    fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    for args in [
+        &["workspace", "check", "--prompt"][..],
+        &["workspace", "check", "--tool", "gemini"],
+        &["workspace", "status"],
+        &["workspace", "doctor"],
+        &["status"],
+    ] {
+        env.cmd()
+            .current_dir(&env.fake_home)
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(contains("profile 'work-gemini' not found"));
+    }
+}
+
+#[test]
+fn prompt_never_initializes_or_locks_missing_config() {
+    let env = TestEnv::new();
+    let prompt = || {
+        env.cmd()
+            .current_dir(&env.fake_home)
+            .args(["workspace", "check", "--prompt"])
+            .assert()
+    };
+    prompt().success().stderr("");
+    assert!(!env.aisw_home.join("config.json").exists());
+    assert!(!env.aisw_home.join("config.json.lock").exists());
+    fs::write(
+        env.aisw_home.join("workspaces.json"),
+        r#"{"default_context":"missing"}"#,
+    )
+    .unwrap();
+    prompt()
+        .success()
+        .stderr(contains("Workspace guard: expected context"));
+    assert!(!env.aisw_home.join("config.json").exists());
+    assert!(!env.aisw_home.join("config.json.lock").exists());
+}
+
+#[test]
+fn prompt_only_needs_profile_metadata_inside_a_binding() {
+    let env = strict_matching_workspace();
+    let path = env.aisw_home.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["profiles"]["gemini"]["work-gemini"]
+        .as_object_mut()
+        .unwrap()
+        .remove("auth_method")
+        .unwrap();
+    fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let prompt = || {
+        env.cmd()
+            .current_dir(&env.fake_home)
+            .args(["workspace", "check", "--prompt"])
+            .assert()
+    };
+    prompt().failure().stderr(contains("could not parse"));
+    fs::remove_file(env.aisw_home.join("workspaces.json")).unwrap();
+    prompt().success().stderr("");
 }
 
 #[test]

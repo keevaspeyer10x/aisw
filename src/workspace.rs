@@ -6,7 +6,8 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::status::{
-    active_profiles_from_config, derive_context_status_from_active, DerivedContextStatus,
+    active_profiles_from_status, collect_status, derive_context_status_from_active,
+    DerivedContextStatus,
 };
 use crate::config::{Config, ConfigStore};
 use crate::error::AiswError;
@@ -290,20 +291,48 @@ pub fn resolve_binding(home: &Path, cwd: &Path) -> Result<WorkspaceBinding> {
     })
 }
 
-/// Resolve the workspace binding and compare it against the active profiles.
-///
-/// Deliberately reads active profiles from config instead of running a full
-/// `collect_status`: classification only needs profile names, and the shell
-/// hook calls this on every directory change, where probing tool binaries,
-/// credential files and the OS keyring would add real per-prompt latency.
+/// The prompt only compares configured names. Leave live tool probes to
+/// explicit diagnostics and launch checks, which must still fail on I/O errors.
+pub(crate) fn collect_prompt_status(home: &Path, cwd: &Path) -> Result<Option<WorkspaceStatus>> {
+    let binding = resolve_binding(home, cwd)?;
+    if binding.expected_context.is_none() {
+        return Ok(None);
+    }
+    let config = ConfigStore::new(home).load_read_only()?;
+    let mut active_profiles = HashMap::new();
+    for tool in Tool::ALL {
+        let active = config.active_for(tool);
+        if let Some(name) = active {
+            config.profile_meta(tool, name)?;
+        }
+        active_profiles.insert(tool, active.map(str::to_owned));
+    }
+    Ok(Some(workspace_status(&config, binding, active_profiles)))
+}
+
 pub fn collect_workspace_status(home: &Path, cwd: &Path) -> Result<WorkspaceStatus> {
     let binding = resolve_binding(home, cwd)?;
-    let config_store = ConfigStore::new(home);
-    let config = config_store.load()?;
-    let active_profiles = active_profiles_from_config(&config);
-    let context_status = derive_context_status_from_active(&config, &active_profiles);
+    let config = ConfigStore::new(home).load()?;
+    let user_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let statuses = collect_status(
+        home,
+        &user_home,
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )?;
+    Ok(workspace_status(
+        &config,
+        binding,
+        active_profiles_from_status(&statuses),
+    ))
+}
 
-    let status = classify_workspace_state(&config, &binding, &active_profiles, &context_status);
+fn workspace_status(
+    config: &Config,
+    binding: WorkspaceBinding,
+    active_profiles: HashMap<Tool, Option<String>>,
+) -> WorkspaceStatus {
+    let context_status = derive_context_status_from_active(config, &active_profiles);
+    let status = classify_workspace_state(config, &binding, &active_profiles, &context_status);
     let recommended_command = match status {
         WorkspaceState::Mismatch | WorkspaceState::AmbiguousActive | WorkspaceState::Unmanaged => {
             binding
@@ -314,7 +343,7 @@ pub fn collect_workspace_status(home: &Path, cwd: &Path) -> Result<WorkspaceStat
         _ => None,
     };
 
-    Ok(WorkspaceStatus {
+    WorkspaceStatus {
         workspace: binding.workspace,
         repo_root: binding.repo_root,
         matched_rule: binding.matched_rule,
@@ -323,7 +352,7 @@ pub fn collect_workspace_status(home: &Path, cwd: &Path) -> Result<WorkspaceStat
         active_profiles,
         status,
         recommended_command,
-    })
+    }
 }
 
 pub fn context_matches_active(

@@ -13,10 +13,10 @@ use crate::machine;
 use crate::output;
 use crate::types::Tool;
 use crate::workspace::{
-    collect_workspace_status, detect_repo, guard_mode, load_repo_local_config,
-    normalize_remote_pattern, repo_local_config_path, save_repo_local_config,
-    validate_context_exists, GitRemoteRule, GuardMode, PathRule, WorkspaceConfig, WorkspaceState,
-    WorkspaceStore,
+    collect_prompt_status, collect_workspace_status, detect_repo, guard_mode,
+    load_repo_local_config, normalize_remote_pattern, repo_local_config_path,
+    save_repo_local_config, validate_context_exists, GitRemoteRule, GuardMode, PathRule,
+    WorkspaceConfig, WorkspaceState, WorkspaceStore,
 };
 
 pub fn run(args: WorkspaceArgs, home: &Path) -> Result<()> {
@@ -479,9 +479,16 @@ fn guard(args: WorkspaceGuardArgs, home: &Path) -> Result<()> {
 }
 
 fn check(args: WorkspaceCheckArgs, home: &Path) -> Result<()> {
-    let mode = guard_mode(home)?;
     let cwd = std::env::current_dir().context("could not determine current directory")?;
-    let status = collect_workspace_status(home, &cwd)?;
+    let prompt_only = args.prompt && args.tool.is_none();
+    let status = if prompt_only {
+        let Some(status) = collect_prompt_status(home, &cwd)? else {
+            return Ok(());
+        };
+        status
+    } else {
+        collect_workspace_status(home, &cwd)?
+    };
 
     if matches!(
         status.status,
@@ -505,7 +512,7 @@ fn check(args: WorkspaceCheckArgs, home: &Path) -> Result<()> {
         .map(|tool| tool.display_name().to_owned())
         .unwrap_or_else(|| "agent".to_owned());
 
-    if args.prompt {
+    if prompt_only {
         output::print_warning_stderr(format!(
             "Workspace guard: expected context '{expected}', current state '{active}' ({status}). Run '{action}'.",
             status = status.status.as_str()
@@ -513,7 +520,7 @@ fn check(args: WorkspaceCheckArgs, home: &Path) -> Result<()> {
         return Ok(());
     }
 
-    match mode {
+    match guard_mode(home)? {
         GuardMode::Warn => {
             output::print_warning_stderr(format!(
                 "Workspace guard warning: expected context '{expected}', current state '{active}' ({status}). Run '{action}' before launching {tool_label}.",

@@ -155,6 +155,16 @@ impl Config {
         tool_profiles(self, tool)
     }
 
+    pub(crate) fn profile_meta(&self, tool: Tool, name: &str) -> Result<&ProfileMeta> {
+        self.profiles_for(tool).get(name).ok_or_else(|| {
+            AiswError::ProfileNotFound {
+                tool,
+                name: name.to_owned(),
+            }
+            .into()
+        })
+    }
+
     pub fn active_for(&self, tool: Tool) -> Option<&str> {
         tool_active(self, tool).as_deref()
     }
@@ -192,6 +202,15 @@ impl ConfigStore {
         }
         let home = dirs::home_dir().context("could not determine home directory")?;
         Ok(home.join(".aisw"))
+    }
+
+    /// A prompt must never initialize config or wait on a writer's lock.
+    pub(crate) fn load_read_only(&self) -> Result<Config> {
+        if self.path.try_exists()? {
+            self.load_existing()
+        } else {
+            Ok(Config::default())
+        }
     }
 
     pub fn load(&self) -> Result<Config> {
