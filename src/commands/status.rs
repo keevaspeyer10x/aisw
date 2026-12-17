@@ -174,7 +174,7 @@ pub(crate) fn collect_status(
             permissions_ok,
         ) = if let Some(name) = active_name {
             let profiles = config.profiles_for(tool);
-            let profile_meta = &profiles[name];
+            let profile_meta = config.profile_meta(tool, name)?;
             let profile_dir = profile_store.profile_dir(tool, name);
             let (creds, perms) = check_profile_storage(
                 &profile_store,
@@ -604,23 +604,27 @@ fn print_json(
     Ok(())
 }
 
+pub(crate) fn active_profiles_from_status(
+    statuses: &[ToolStatus],
+) -> std::collections::HashMap<Tool, Option<String>> {
+    statuses
+        .iter()
+        .map(|status| (status.tool, status.active_profile.clone()))
+        .collect()
+}
+
 pub(crate) fn derive_context_status(
     config: &Config,
     statuses: &[ToolStatus],
 ) -> DerivedContextStatus {
-    let active_profiles = Tool::ALL
-        .iter()
-        .map(|tool| {
-            (
-                *tool,
-                statuses
-                    .iter()
-                    .find(|status| status.tool == *tool)
-                    .and_then(|status| status.active_profile.clone()),
-            )
-        })
-        .collect::<std::collections::HashMap<_, _>>();
+    let active_profiles = active_profiles_from_status(statuses);
+    derive_context_status_from_active(config, &active_profiles)
+}
 
+pub(crate) fn derive_context_status_from_active(
+    config: &Config,
+    active_profiles: &std::collections::HashMap<Tool, Option<String>>,
+) -> DerivedContextStatus {
     let mut matches = Vec::new();
     let mut drift_candidates = Vec::new();
     for (name, context) in config.contexts() {
